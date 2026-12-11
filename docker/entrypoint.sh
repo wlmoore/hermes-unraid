@@ -43,6 +43,7 @@ export API_SERVER_HOST="${API_SERVER_HOST:-0.0.0.0}"
 export API_SERVER_PORT="${API_SERVER_PORT:-8642}"
 
 pids=()
+svc_names=()
 shutdown_requested=0
 
 log() {
@@ -404,8 +405,13 @@ prepare_runtime_layout() {
 start_service() {
   local name="$1"
   shift
-  stdbuf -oL -eL "$@" 2>&1 | sed -u "s/^/[$name] /" &
-  pids+=("$!")
+  # HERMES_OVERLAY_SUPERVISE: $! is the service, not sed.
+  # Stock `cmd | sed &` made $! the prefixer; bash wait -n then hangs if
+  # that PID was already reaped (health URL can succeed first).
+  stdbuf -oL -eL "$@" > >(stdbuf -oL sed -u "s/^/[$name] /") 2>&1 &
+  local pid=$!
+  pids+=("$pid")
+  svc_names+=("$name")
 }
 
 wait_for_url() {
@@ -471,7 +477,7 @@ ensure_telegram_deps
 log "Gateway API auth configured with a ${#API_SERVER_KEY}-character key"
 log "Hermes WebUI agent source is ${HERMES_WEBUI_AGENT_DIR}"
 log "Starting Hermes gateway, dashboard, and WebUI"
-start_service gateway gosu hermes "$VIRTUAL_ENV/bin/hermes" gateway run
+start_service gateway gosu hermes "$VIRTUAL_ENV/bin/hermes" gateway run --external-supervisor
 
 dashboard_command=(gosu hermes "$VIRTUAL_ENV/bin/hermes" dashboard --host "$DASHBOARD_HOST" --port "$DASHBOARD_PORT" --no-open)
 
@@ -486,7 +492,47 @@ wait_for_url dashboard "http://127.0.0.1:${DASHBOARD_PORT}/"
 wait_for_url webui "http://127.0.0.1:${WEBUI_PORT}/health"
 
 log "Hermes Suite started successfully"
-wait -n "${pids[@]}"
-status=$?
-log "A Hermes Suite service exited unexpectedly with status $status"
-cleanup "$status"
+# HERMES_OVERLAY_SUPERVISE: poll; bash wait -n ignores already-dead PIDs.
+declare -A SVC_RESTARTS=()
+declare -A SVC_LAST=()  # reset restart count after 10 min of stability
+while (( shutdown_requested == 0 )); do
+  sleep 2
+  alive_pids=()
+  alive_names=()
+  restart_list=()
+  for i in "${!pids[@]}"; do
+    if kill -0 "${pids[i]}" 2>/dev/null; then
+      alive_pids+=("${pids[i]}")
+      alive_names+=("${svc_names[i]}")
+    else
+      restart_list+=("${svc_names[i]}")
+    fi
+  done
+  pids=("${alive_pids[@]}")
+  svc_names=("${alive_names[@]}")
+  for name in "${restart_list[@]}"; do
+    now=$(date +%s)
+    if (( now - ${SVC_LAST[$name]:-0} > 600 )); then SVC_RESTARTS[$name]=0; fi
+    SVC_LAST[$name]=$now
+    SVC_RESTARTS[$name]=$(( ${SVC_RESTARTS[$name]:-0} + 1 ))
+    if (( SVC_RESTARTS[$name] > 8 )); then
+      log "$name crash-looped (${SVC_RESTARTS[$name]}); stopping suite"
+      cleanup 1
+    fi
+    log "$name died; restart ${SVC_RESTARTS[$name]}/8"
+    case "$name" in
+      gateway)
+        start_service gateway gosu hermes "$VIRTUAL_ENV/bin/hermes" gateway run --external-supervisor
+        ;;
+      dashboard)
+        start_service dashboard "${dashboard_command[@]}"
+        ;;
+      webui)
+        start_service webui gosu hermes bash -lc "cd '$WEBUI_DIR' && export HOME=/home/hermeswebui HERMES_WEBUI_AGENT_DIR='$INSTALL_DIR' && exec /opt/hermes/.venv/bin/python server.py"
+        ;;
+      *)
+        log "unknown service $name; not restarting"
+        ;;
+    esac
+  done
+done
